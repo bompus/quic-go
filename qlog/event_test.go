@@ -756,6 +756,22 @@ func TestPacketDropped(t *testing.T) {
 		"trigger": "rejected",
 		"details": {"reason": "dos_prevention"}
 	}`, ev)
+
+	_, ev = testEventEncoding(t, &PacketDropped{
+		Header: PacketHeader{
+			PacketType:   PacketTypeInitial,
+			PacketNumber: protocol.InvalidPacketNumber,
+			Version:      protocol.Version1,
+		},
+		Raw:     RawInfo{Length: 1200, PayloadLength: OmitLength},
+		Trigger: PacketDropRetryQueueFull,
+	})
+	require.JSONEq(t, `{
+		"header": {"packet_type": "initial", "version": {"value": "00000001", "name": "v1"}},
+		"raw": {"length": 1200},
+		"trigger": "rejected",
+		"details": {"reason": "retry_queue_full"}
+	}`, ev)
 }
 
 func TestUDPDatagramDropped(t *testing.T) {

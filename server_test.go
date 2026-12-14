@@ -585,6 +585,107 @@ func TestServerRetryQueueCapacity(t *testing.T) {
 	})
 }
 
+func TestServerRetryQueueOverflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &retryTestPacketConn{
+			mockPacketConn: mockPacketConn{
+				localAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9001},
+				readErrs:  make(chan error),
+			},
+			writes:  make(chan []byte),
+			unblock: make(chan struct{}),
+		}
+		var eventRecorder events.Recorder
+		const capacity = 2
+		tr := &Transport{
+			Conn:                conn,
+			createdConn:         true,
+			VerifySourceAddress: func(net.Addr) bool { return true },
+			RetryQueueCapacity:  capacity,
+			Tracer:              &eventRecorder,
+		}
+		defer tr.Close()
+		unblock := sync.OnceFunc(func() { close(conn.unblock) })
+		defer unblock()
+		ln, err := tr.Listen(&tls.Config{}, nil)
+		require.NoError(t, err)
+
+		remoteAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9002}
+		destID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+		makeInitial := func(i byte, v protocol.Version, payloadLen int) receivedPacket {
+			t.Helper()
+			extHdr := &wire.ExtendedHeader{
+				Header: wire.Header{
+					Type:             protocol.PacketTypeInitial,
+					SrcConnectionID:  protocol.ParseConnectionID([]byte{i}),
+					DestConnectionID: destID,
+					Length:           protocol.ByteCount(payloadLen),
+					Version:          v,
+				},
+				PacketNumberLen: protocol.PacketNumberLen4,
+			}
+			b, err := extHdr.Append(nil, v)
+			require.NoError(t, err)
+			return receivedPacket{
+				remoteAddr: remoteAddr,
+				data:       append(b, make([]byte, payloadLen)...),
+				buffer:     udp.GetPacketBuffer(),
+				rcvTime:    monotime.Now(),
+			}
+		}
+
+		// Block runSendQueue in WriteTo on the first Retry, then fill retryQueue to capacity.
+		ln.baseServer.handlePacket(makeInitial(0, protocol.Version1, protocol.MinInitialPacketSize))
+		synctest.Wait()
+		for i := range capacity {
+			ln.baseServer.handlePacket(makeInitial(byte(i+1), protocol.Version1, protocol.MinInitialPacketSize))
+		}
+		synctest.Wait()
+		require.Len(t, ln.baseServer.retryQueue, capacity)
+		require.Empty(t, eventRecorder.Events(qlog.PacketDropped{}))
+
+		// Enqueue two overflow packets with distinct versions and sizes.
+		overflow1 := makeInitial(10, protocol.Version1, protocol.MinInitialPacketSize+32)
+		overflow1Size := int(overflow1.Size())
+		overflow2 := makeInitial(11, protocol.Version2, protocol.MinInitialPacketSize+64)
+		overflow2Size := int(overflow2.Size())
+		ln.baseServer.handlePacket(overflow1)
+		ln.baseServer.handlePacket(overflow2)
+		synctest.Wait()
+
+		require.Equal(t,
+			[]qlogwriter.Event{
+				qlog.PacketDropped{
+					Header: qlog.PacketHeader{
+						PacketType:   qlog.PacketTypeInitial,
+						PacketNumber: protocol.InvalidPacketNumber,
+						Version:      protocol.Version1,
+					},
+					Raw:     qlog.RawInfo{Length: overflow1Size, PayloadLength: qlog.OmitLength},
+					Trigger: qlog.PacketDropRetryQueueFull,
+				},
+				qlog.PacketDropped{
+					Header: qlog.PacketHeader{
+						PacketType:   qlog.PacketTypeInitial,
+						PacketNumber: protocol.InvalidPacketNumber,
+						Version:      protocol.Version2,
+					},
+					Raw:     qlog.RawInfo{Length: overflow2Size, PayloadLength: qlog.OmitLength},
+					Trigger: qlog.PacketDropRetryQueueFull,
+				},
+			},
+			eventRecorder.Events(qlog.PacketDropped{}),
+		)
+
+		// Closing the listener discards queued Retries without emitting retry-queue-full drops.
+		eventRecorder.Clear()
+		require.NoError(t, ln.Close())
+		unblock()
+		synctest.Wait()
+		require.Empty(t, eventRecorder.Events(qlog.PacketDropped{}))
+	})
+}
+
 func TestServerRetryReleasesBuffer(t *testing.T) {
 	for _, writeErr := range []error{nil, errors.New("write failed")} {
 		name := "success"
