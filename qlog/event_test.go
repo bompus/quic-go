@@ -716,6 +716,22 @@ func TestPacketDropped(t *testing.T) {
 		"raw": {"length": 1337},
 		"trigger": "duplicate"
 	}`, ev)
+
+	_, ev = testEventEncoding(t, &PacketDropped{
+		Header: PacketHeader{
+			PacketType:   PacketTypeInitial,
+			PacketNumber: protocol.InvalidPacketNumber,
+			Version:      protocol.Version1,
+		},
+		Raw:     RawInfo{Length: 1200, PayloadLength: OmitLength},
+		Trigger: PacketDropRetryQueueFull,
+	})
+	require.JSONEq(t, `{
+		"header": {"packet_type": "initial", "version": "1"},
+		"raw": {"length": 1200},
+		"trigger": "rejected",
+		"details": {"reason": "retry_queue_full"}
+	}`, ev)
 }
 
 func TestDatagramDropped(t *testing.T) {
