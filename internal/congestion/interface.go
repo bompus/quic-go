@@ -13,6 +13,8 @@ const (
 	AlgorithmNewReno Algorithm = iota
 	// AlgorithmPrague is Prague (draft-briscoe-iccrg-prague-congestion-control).
 	AlgorithmPrague
+	// AlgorithmBBR3 is BBRv3 (port of Google's tcp_bbr3.c).
+	AlgorithmBBR3
 )
 
 // A SendAlgorithm performs congestion control
@@ -29,4 +31,14 @@ type SendAlgorithm interface {
 	OnECNCongestionEvent(largestAcked protocol.PacketNumber, newECNCE int64, eventTime monotime.Time)
 	OnSpuriousLoss(number protocol.PacketNumber)
 	SetMaxDatagramSize(protocol.ByteCount)
+}
+
+// PacketEventSendAlgorithm is an optional interface implemented by congestion
+// controllers (such as BBRv3) that require bytes-in-flight on send and per-packet
+// byte counts and timestamps on loss and spurious-loss events.
+type PacketEventSendAlgorithm interface {
+	SendAlgorithm
+	OnPacketSentWithInFlight(sentTime monotime.Time, bytesInFlight protocol.ByteCount, packetNumber protocol.PacketNumber, bytes protocol.ByteCount, isRetransmittable bool)
+	OnPacketLost(number protocol.PacketNumber, lostBytes protocol.ByteCount, eventTime monotime.Time)
+	OnSpuriousLossAt(number protocol.PacketNumber, eventTime monotime.Time)
 }

@@ -40,7 +40,7 @@ func validateConfig(config *Config) error {
 		}
 	}
 	switch config.CongestionControl {
-	case CongestionControlNewReno, CongestionControlPrague:
+	case CongestionControlNewReno, CongestionControlPrague, CongestionControlBBR3:
 	default:
 		return fmt.Errorf("invalid congestion control algorithm: %d", config.CongestionControl)
 	}

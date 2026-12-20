@@ -31,6 +31,7 @@ func TestConfigValidation(t *testing.T) {
 
 	t.Run("congestion control", func(t *testing.T) {
 		require.NoError(t, validateConfig(&Config{CongestionControl: CongestionControlPrague}))
+		require.NoError(t, validateConfig(&Config{CongestionControl: CongestionControlBBR3}))
 		require.EqualError(t, validateConfig(&Config{CongestionControl: 42}), "invalid congestion control algorithm: 42")
 	})
 

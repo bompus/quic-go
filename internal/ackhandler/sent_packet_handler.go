@@ -112,9 +112,10 @@ type sentPacketHandler struct {
 
 	bytesInFlight protocol.ByteCount
 
-	congestion congestion.SendAlgorithm
-	rttStats   *utils.RTTStats
-	connStats  *utils.ConnectionStats
+	congestion   congestion.SendAlgorithm
+	packetEvents congestion.PacketEventSendAlgorithm
+	rttStats     *utils.RTTStats
+	connStats    *utils.ConnectionStats
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -128,6 +129,7 @@ type sentPacketHandler struct {
 
 	enableECN  bool
 	ecnTracker ecnHandler
+	cc         congestion.Algorithm
 	prague     bool
 
 	perspective protocol.Perspective
@@ -156,7 +158,6 @@ func NewSentPacketHandler(
 ) SentPacketHandler {
 	// Prague requires ECN.
 	prague := cc == congestion.AlgorithmPrague && enableECN
-	congestion := congestion.NewRenoSender(rttStats, initialMaxDatagramSize, prague, qlogger)
 
 	h := &sentPacketHandler{
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,
@@ -175,13 +176,14 @@ func NewSentPacketHandler(
 		lostPackets:        *newLostPacketTracker(),
 		rttStats:           rttStats,
 		connStats:          connStats,
-		congestion:         congestion,
 		ignorePacketsBelow: ignorePacketsBelow,
+		cc:                 cc,
 		prague:             prague,
 		perspective:        pers,
 		qlogger:            qlogger,
 		logger:             logger,
 	}
+	h.initCongestion(initialMaxDatagramSize, enableECN)
 	if enableECN {
 		h.enableECN = true
 		// Prague sets ECT(1) on all packets (draft-briscoe-iccrg-prague-congestion-control-04, Section 2.2).
@@ -194,6 +196,17 @@ func NewSentPacketHandler(
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	h.qlogRecoveryParametersSet(true)
 	return h
+}
+
+func (h *sentPacketHandler) initCongestion(initialMaxDatagramSize protocol.ByteCount, enableECN bool) {
+	if h.cc == congestion.AlgorithmBBR3 {
+		bbr := congestion.NewBBR3Sender(h.rttStats, initialMaxDatagramSize)
+		h.congestion = bbr
+		h.packetEvents = bbr
+		return
+	}
+	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.prague && enableECN, h.qlogger)
+	h.packetEvents = nil
 }
 
 func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
@@ -209,9 +222,13 @@ func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
 	if initial {
 		ev.InitialCongestionWindow = h.congestion.GetCongestionWindow()
 		ev.InitialRTT = h.rttStats.SmoothedRTT()
-		ev.CongestionController = "newreno"
-		if h.prague && h.enableECN {
+		switch {
+		case h.cc == congestion.AlgorithmBBR3:
+			ev.CongestionController = "bbr3"
+		case h.prague && h.enableECN:
 			ev.CongestionController = "prague"
+		default:
+			ev.CongestionController = "newreno"
 		}
 	}
 	h.qlogger.RecordEvent(ev)
@@ -355,7 +372,11 @@ func (h *sentPacketHandler) SentPacket(
 			h.numProbesToSend--
 		}
 	}
-	h.congestion.OnPacketSent(t, pn, size, isAckEliciting)
+	if h.packetEvents != nil {
+		h.packetEvents.OnPacketSentWithInFlight(t, h.bytesInFlight, pn, size, isAckEliciting)
+	} else {
+		h.congestion.OnPacketSent(t, pn, size, isAckEliciting)
+	}
 
 	if encLevel == protocol.Encryption1RTT && h.enableECN {
 		h.ecnTracker.SentPacket(t, pn, ecn)
@@ -519,7 +540,11 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	}
 	// report spurious losses after any new congestion events from this ACK
 	for _, pn := range spuriousLosses {
-		h.congestion.OnSpuriousLoss(pn)
+		if h.packetEvents != nil {
+			h.packetEvents.OnSpuriousLossAt(pn, rcvTime)
+		} else {
+			h.congestion.OnSpuriousLoss(pn)
+		}
 	}
 	if len(ackedPackets) == 0 {
 		if len(spuriousLosses) > 0 && h.qlogger != nil {
@@ -1009,7 +1034,11 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 				if !p.IsPathMTUProbePacket {
 					h.connStats.PacketsLost.Add(1)
 					h.connStats.BytesLost.Add(int64(p.Length))
-					h.congestion.OnCongestionEvent(pn)
+					if h.packetEvents != nil {
+						h.packetEvents.OnPacketLost(pn, p.Length, now)
+					} else {
+						h.congestion.OnCongestionEvent(pn)
+					}
 				}
 			}
 			// ECN validation fails if all ECN-marked packets are lost, including ACK-only packets.
@@ -1312,7 +1341,7 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.prague && enableECN, h.qlogger)
+	h.initCongestion(initialMaxDatagramSize, enableECN)
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	if h.ecnTracker != nil {
 		h.enableECN = enableECN

@@ -2270,3 +2270,81 @@ func benchmarkSendAndAcknowledge(b *testing.B, ackEvery, inFlight int) {
 		}
 	}
 }
+
+func TestSentPacketHandlerBBR3(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	connStats := &utils.ConnectionStats{}
+	var eventRecorder events.Recorder
+	sph := NewSentPacketHandler(
+		0,
+		1200,
+		rttStats,
+		connStats,
+		true,
+		false,
+		congestion.AlgorithmBBR3,
+		nil,
+		protocol.PerspectiveClient,
+		&eventRecorder,
+		utils.DefaultLogger,
+	)
+	h := sph.(*sentPacketHandler)
+	require.NotNil(t, h.packetEvents)
+	require.Equal(t,
+		[]qlogwriter.Event{
+			qlog.RecoveryParametersSet{
+				ReorderingThreshold:     3,
+				TimeThreshold:           9.0 / 8,
+				TimerGranularity:        protocol.TimerGranularity,
+				InitialCongestionWindow: h.congestion.GetCongestionWindow(),
+				InitialRTT:              rttStats.SmoothedRTT(),
+				CongestionController:    "bbr3",
+			},
+		},
+		eventRecorder.Events(),
+	)
+
+	now := monotime.Now()
+	sph.DropPackets(protocol.EncryptionInitial, now)
+	sph.DropPackets(protocol.EncryptionHandshake, now)
+
+	// Send 5 packets, ACK packets 1..4 to trigger packet-threshold loss of packet 0,
+	// then ACK packet 0 to trigger spurious-loss reporting.
+	for i := range 5 {
+		pn := sph.PopPacketNumber(protocol.PacketNumberSpaceAppData)
+		sph.SentPacket(
+			now.Add(time.Duration(i)*time.Millisecond),
+			pn,
+			protocol.InvalidPacketNumber,
+			[]StreamFrame{{Frame: &wire.StreamFrame{}}},
+			nil,
+			protocol.Encryption1RTT,
+			protocol.ECNNon,
+			1200,
+			false,
+			false,
+		)
+	}
+	acked1RTT, err := sph.ReceivedAck(
+		&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 1, Largest: 4}}},
+		protocol.Encryption1RTT,
+		now.Add(30*time.Millisecond),
+	)
+	require.NoError(t, err)
+	require.True(t, acked1RTT)
+	require.Equal(t, int64(1), connStats.PacketsLost.Load())
+
+	_, err = sph.ReceivedAck(
+		&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 4}}},
+		protocol.Encryption1RTT,
+		now.Add(35*time.Millisecond),
+	)
+	require.NoError(t, err)
+	require.Greater(t, connStats.CongestionWindow.Load(), uint64(0))
+
+	// Path migration must keep BBRv3 enabled on the new congestion controller.
+	prevCongestion := h.congestion
+	sph.MigratedPath(now.Add(40*time.Millisecond), 1200, false)
+	require.NotSame(t, prevCongestion, h.congestion)
+	require.NotNil(t, h.packetEvents)
+}
