@@ -37,6 +37,8 @@ const (
 	// Prague requires ECN: NewReno is used if the connection's net.PacketConn doesn't support ECN.
 	// Prague support is experimental, and might change or be removed in future versions.
 	CongestionControlPrague = congestion.AlgorithmPrague
+	// CongestionControlBBR3 is BBRv3 (port of Google's tcp_bbr3.c).
+	CongestionControlBBR3 = congestion.AlgorithmBBR3
 )
 
 // SupportedVersions returns the support versions, sorted in descending order of preference.

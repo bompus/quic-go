@@ -75,6 +75,19 @@ func TestCongestionControlPrague(t *testing.T) {
 	require.Less(t, throughputBleached, 1.1*bandwidth)
 }
 
+func TestCongestionControlBBR3(t *testing.T) {
+	const (
+		bandwidth = 10_000_000 // bits per second
+		rtt       = 40 * time.Millisecond
+	)
+	throughput, stats := measureBulkTransfer(t, simnet.LinkSettings{Bandwidth: bandwidth}, rtt, true, quic.CongestionControlBBR3)
+	t.Logf("BBRv3: %.2f Mbit/s, %d packets lost, smoothed RTT %s",
+		throughput/1e6, stats.PacketsLost, stats.SmoothedRTT)
+
+	require.Greater(t, throughput, 0.85*bandwidth)
+	require.Less(t, throughput, 1.1*bandwidth)
+}
+
 // measureBulkTransfer sends 10 MB over a link with the given uplink settings,
 // using the given congestion control algorithm on the sender.
 // It returns the throughput in bits per second, and the sender's connection stats.
